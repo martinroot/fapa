@@ -16,7 +16,6 @@
       '<div style="font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:#a9b0c5">Реклама</div>' +
       '<div style="font-size:20px;font-weight:700;margin:10px 0 4px">Короткая пауза</div>' +
       '<div style="color:#9da4b8;font-size:13px">Просмотр рекламы — <span id="fapaAdTimer">5</span> сек.</div>' +
-      '<div id="fapaAdSlot" style="min-height:110px;margin:14px 0;border:1px dashed #34394a;border-radius:9px;display:flex;align-items:center;justify-content:center;color:#697089;font-size:12px">рекламный блок</div>' +
       '<div style="height:5px;background:#2b3040;border-radius:4px;overflow:hidden"><div id="fapaAdBar" style="height:100%;width:100%;background:linear-gradient(90deg,#7c6cff,#ff6ba8);transition:width 1s linear"></div></div>' +
       '<div style="color:#6f768a;font-size:11px;margin-top:12px">Продолжим автоматически</div>' +
       '</div>';
@@ -59,7 +58,16 @@
 
   window.FAPA_ADS = {
     onSwipe: function (n) {
-      if (n > 0 && n % 5 === 0) showGate();
+      if (n <= 0 || n % 5 !== 0) return;
+      // MyBid SDK was loaded with data-admman (no autostart): start its real
+      // push/inpage formats exactly at the gate, not on the first swipe.
+      try {
+        if (window.AdManager && typeof window.AdManager.init === 'function' && !window.__fapaAdInited) {
+          window.__fapaAdInited = true;
+          window.AdManager.init();
+        }
+      } catch (_) {}
+      showGate();
     }
   };
 })();
