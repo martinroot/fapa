@@ -83,6 +83,7 @@ body { overflow-y: auto !important; background:#000; color:#fff; }
 .topbar a { color:#fff; text-decoration:none; font-size:22px; }
 </style>
 <script defer src="https://vibemetrics.click/tracker.js" data-site-id="fapa-cam" data-site-key="7b8cH_grFS_eZEm3Itb4Mh-hW28sjhia_WegOQDRd_k"></script>
+<script async src="https://js.mbidadm.com/static/scripts.js" data-admpid="474410"></script>
 </head>
 <body>
 <div class="catalog">

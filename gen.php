@@ -368,6 +368,7 @@ $defaultDemoResult = '/showcase/gen_1783626085_44d7e7.png';
       background:#000; width:100%; max-width:575px; z-index:50; }
   </style>
 <script defer src="https://vibemetrics.click/tracker.js" data-site-id="fapa-cam" data-site-key="7b8cH_grFS_eZEm3Itb4Mh-hW28sjhia_WegOQDRd_k"></script>
+<script async src="https://js.mbidadm.com/static/scripts.js" data-admpid="474410"></script>
 </head>
 <body>
 
