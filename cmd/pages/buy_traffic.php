@@ -91,6 +91,67 @@ $totalClicks = (int)($rowTotal['clicks'] ?? 0);
 $totalSpend = (float)($rowTotal['spend'] ?? 0);
 $totalLeads = (int)($rowTotal['l1'] ?? 0);
 
+function parse_amount($v): float {
+    return (float)str_replace(['$', ' ', ',', "\u{00A0}"], ['', '', '.', ''], (string)$v);
+}
+
+// ---- Kadam: итоги кампании и разрез по странам (источник расхода) ----
+[$kbearer, $kapp, $kcli] = fapa_kadam_token();
+$kadTotal = api_cache('kadam-total-' . $from . '-' . $to, function () use ($kbearer, $from, $to) {
+    $d = api_json('POST', 'https://partners.kadam.net/api/v1/campaigns', $kbearer, [
+        'page' => 1, 'perPage' => 10,
+        'filters' => ['dateFrom' => $from, 'dateTo' => $to, 'campaignId' => 973225],
+    ]);
+    $r = ($d['data']['rows'] ?? [])[0] ?? [];
+    return [
+        'spend' => parse_amount($r['moneyOut'] ?? 0),
+        'clicks' => (int)parse_amount($r['clicks'] ?? 0),
+        'views' => (int)parse_amount($r['views'] ?? 0),
+    ];
+});
+$kadSpend = (float)($kadTotal['spend'] ?? 0);
+$kadClicks = (int)($kadTotal['clicks'] ?? 0);
+
+$RU_CC = [
+  'США'=>'US','Япония'=>'JP','Германия'=>'DE','Великобритания'=>'GB','Франция'=>'FR','Канада'=>'CA',
+  'Австралия'=>'AU','Нидерланды'=>'NL','Бельгия'=>'BE','Швейцария'=>'CH','Австрия'=>'AT','Швеция'=>'SE',
+  'Норвегия'=>'NO','Дания'=>'DK','Финляндия'=>'FI','Ирландия'=>'IE','Италия'=>'IT','Испания'=>'ES',
+  'Новая Зеландия'=>'NZ','Сингапур'=>'SG','Гонконг'=>'HK','Израиль'=>'IL','Люксембург'=>'LU',
+  'Исландия'=>'IS','Монако'=>'MC','Лихтенштейн'=>'LI','Венгрия'=>'HU','Албания'=>'AL','Грузия'=>'GE',
+  'Босния и Герцеговина'=>'BA','Босния'=>'BA','Румыния'=>'RO','Азербайджан'=>'AZ','Украина'=>'UA',
+  'Польша'=>'PL','Чехия'=>'CZ','Латвия'=>'LV','Литва'=>'LT','Эстония'=>'EE','Словакия'=>'SK',
+  'Словения'=>'SI','Хорватия'=>'HR','Сербия'=>'RS','Греция'=>'GR','Португалия'=>'PT','Кипр'=>'CY',
+  'Казахстан'=>'KZ','ОАЭ'=>'AE','Турция'=>'TR','Бразилия'=>'BR','Мексика'=>'MX','Индия'=>'IN',
+];
+$kadCountries = api_cache('kadam-countries-' . $from . '-' . $to, function () use ($kbearer, $from, $to) {
+    $d = api_json('POST', 'https://partners.kadam.net/api/v1/custom-reports/data', $kbearer, [
+        'groups' => ['traffic_region'],
+        'metrics' => ['finance_moneyOut', 'traffic_clicks'],
+        'filters' => [
+            'dateFrom' => $from, 'dateTo' => $to, 'timezone' => 3,
+            'filters' => [['id' => 'advertiser_campaign', 'type' => 'list', 'include' => [973225]]],
+        ],
+        'sort' => ['traffic_region' => 'desc'],
+    ]);
+    $out = [];
+    foreach (($d['data']['rows'] ?? []) as $r) {
+        $name = (string)($r['traffic_region']['value'] ?? '');
+        if ($name === '') continue;
+        $out[] = [
+            'name' => $name,
+            'spend' => (float)($r['finance_moneyOut']['value'] ?? 0),
+            'clicks' => (int)parse_amount($r['traffic_clicks']['value'] ?? 0),
+        ];
+    }
+    usort($out, fn($a, $b) => $b['spend'] <=> $a['spend'] ?: $b['clicks'] <=> $a['clicks']);
+    return ['rows' => $out];
+});
+$kadCountryRows = $kadCountries['rows'] ?? [];
+
+// Локальные лиды/JS по cc, чтобы привязать их к стране Kadam
+$localByCc = [];
+foreach ($countries as $r) $localByCc[(string)$r['country']] = $r;
+
 // ---- Kadam: паблишеры по campaigns 973225 ----
 [$kbearer, $kapp, $kcli] = fapa_kadam_token();
 $kadam = api_cache('kadam-sites-' . $from . '-' . $to, function () use ($kbearer, $from, $to) {
@@ -155,12 +216,12 @@ if ($mbrow) {
 
 <div class="row g-3 mb-4">
   <?php foreach ([
-      'Клики' => number_format($totalClicks), 'Расход' => money($totalSpend),
-      'CPM расхода' => cpm($totalSpend, $totalClicks),
+      'Клики' => number_format($kadClicks), 'Расход Kadam' => money($kadSpend),
+      'CPM расхода' => cpm($kadSpend, $kadClicks),
       'Доход MyBid' => $mybidRevenue === null ? 'н/д' : money($mybidRevenue),
-      'CPM дохода' => $mybidRevenue === null ? 'н/д' : cpm((float)$mybidRevenue, $totalClicks),
+      'CPM дохода' => $mybidRevenue === null ? 'н/д' : cpm((float)$mybidRevenue, $kadClicks),
       'Лиды L1' => number_format($totalLeads),
-      'ROI' => $mybidRevenue === null ? '—' : pct((float)$mybidRevenue, $totalSpend),
+      'ROI' => $mybidRevenue === null ? '—' : pct((float)$mybidRevenue, $kadSpend),
   ] as $k => $v): ?>
     <div class="col-md-3"><div class="card"><div class="card-body py-2">
       <div class="small text-muted"><?php echo h($k); ?></div><div class="h5 mb-0"><?php echo h($v); ?></div>
@@ -177,21 +238,27 @@ if ($mbrow) {
 <div class="card mb-4">
   <div class="card-body">
     <h5 class="card-title">Страны: расход / доход / CPM</h5>
-    <div class="small text-muted mb-2">Доход по стране недоступен: MyBid считает деньги по тегу без разреза по гео. CPM дохода считается глобально, CPM расхода — по стране.</div>
+    <div class="small text-muted mb-2">Расход и клики — из Kadam API (`campaigns` + `custom-reports/data`). Доход по стране недоступен: MyBid считает деньги по тегу без разреза по гео. JS и лиды — из локального трекера.</div>
     <div class="table-responsive"><table class="table table-sm table-striped align-middle">
-      <thead><tr><th>Страна</th><th>Клики</th><th>Расход</th><th>CPM расхода</th><th>JS %</th><th>L1</th><th>L2–L5</th><th>CPM L1</th></tr></thead>
+      <thead><tr><th>Страна</th><th>Клики Kadam</th><th>Расход Kadam</th><th>CPM расхода</th><th>Клики лок.</th><th>JS %</th><th>L1</th><th>L2–L5</th><th>CPM L1</th></tr></thead>
       <tbody>
-      <?php if (!$countries): ?><tr><td colspan="8" class="text-center text-muted">Нет данных</td></tr><?php endif; ?>
-      <?php foreach ($countries as $r): $n = (int)$r['clicks']; $sp = num($r['spend']); ?>
+      <?php if (!$kadCountryRows): ?><tr><td colspan="9" class="text-center text-muted">Нет данных Kadam</td></tr><?php endif; ?>
+      <?php foreach ($kadCountryRows as $r):
+          $cc = $RU_CC[$r['name']] ?? '??';
+          $loc = $localByCc[$cc] ?? [];
+          $n = (int)$r['clicks']; $sp = (float)$r['spend'];
+          $l1 = (int)($loc['l1'] ?? 0);
+      ?>
         <tr>
-          <td><b><?php echo h($r['country'] ?: '??'); ?></b></td>
-          <td><?php echo $n; ?></td>
+          <td><b><?php echo h($r['name']); ?></b> <span class="text-muted small"><?php echo h($cc); ?></span></td>
+          <td><?php echo number_format($n); ?></td>
           <td><?php echo money($sp); ?></td>
           <td><?php echo cpm($sp, $n); ?></td>
-          <td><?php echo $n ? number_format(num($r['js']) / $n * 100, 1, '.', ' ') : '0'; ?></td>
-          <td><?php echo (int)$r['l1']; ?></td>
-          <td><?php echo (int)$r['l2'] + (int)$r['l3'] + (int)$r['l4'] + (int)$r['l5']; ?></td>
-          <td><?php echo cpm((int)$r['l1'], $n); ?></td>
+          <td><?php echo number_format((int)($loc['clicks'] ?? 0)); ?></td>
+          <td><?php echo $n ? number_format(num($loc['js'] ?? 0) / max(1, (int)($loc['clicks'] ?? 1)) * 100, 1, '.', ' ') : '0'; ?></td>
+          <td><?php echo $l1; ?></td>
+          <td><?php echo (int)($loc['l2'] ?? 0) + (int)($loc['l3'] ?? 0) + (int)($loc['l4'] ?? 0) + (int)($loc['l5'] ?? 0); ?></td>
+          <td><?php echo cpm($l1, $n); ?></td>
         </tr>
       <?php endforeach; ?>
       </tbody>
@@ -210,7 +277,7 @@ if ($mbrow) {
       <?php endforeach; ?>
       </tbody>
     </table></div>
-    <div class="small text-muted">Всего паблишеров с кликами: <?php echo count($allPubs); ?> · Kadam API вернул: <?php echo count($kadamRows); ?> · расход Kadam API: <?php echo money($kadamSpend); ?> · клики Kadam API: <?php echo $kadamClicks; ?></div>
+    <div class="small text-muted">Всего паблишеров с кликами (локально): <?php echo count($allPubs); ?> · Kadam API площадок: <?php echo count($kadamRows); ?> · расход площадок Kadam: <?php echo money($kadamSpend); ?> · campaign Kadam: клики <?php echo number_format($kadClicks); ?>, расход <?php echo money($kadSpend); ?> · локально: клики <?php echo number_format($totalClicks); ?>, cost <?php echo money($totalSpend); ?></div>
   </div>
 </div>
 
