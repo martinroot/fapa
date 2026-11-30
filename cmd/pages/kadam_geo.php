@@ -26,7 +26,7 @@ $KADAM = [
     'campaignId' => FAPA_KADAM_CAMPAIGN_ID,
 ];
 
-const KG_MIN_BID = 0.00011;
+const KG_MIN_BID = 0.00010;
 const KG_MAX_BID = 0.00500;
 
 // --- пороги "плохих GEO" ---
@@ -43,17 +43,47 @@ $minL3Pct  = 1.0;
 $minL4Pct  = 0.3;
 
 // ------------------ Kadam HTTP helper ------------------
+function kg_api(string $method, string $url, string $token, ?array $body = null, int $timeout = 30): array {
+    $ch = curl_init($url);
+    $h = ['Authorization: Bearer ' . $token, 'User-Agent: curl/8.5.0', 'Accept: application/json'];
+    $opt = [CURLOPT_RETURNTRANSFER=>true, CURLOPT_CUSTOMREQUEST=>$method, CURLOPT_TIMEOUT=>$timeout, CURLOPT_HTTPHEADER=>$h];
+    if ($body !== null) {
+        $h[] = 'Content-Type: application/json';
+        $opt[CURLOPT_HTTPHEADER] = $h;
+        $opt[CURLOPT_POSTFIELDS] = json_encode($body, JSON_UNESCAPED_SLASHES | JSON_UNESCAPED_UNICODE);
+    }
+    curl_setopt_array($ch, $opt);
+    $raw = curl_exec($ch);
+    return [(int)curl_getinfo($ch, CURLINFO_HTTP_CODE), (string)$raw, json_decode((string)$raw, true)];
+}
+
+/** API v1: GET campaign -> replace bids[] -> PUT full payload -> GET readback. */
 function kadam_post_update_campaign(array $data, array $cfg, int $timeout = 30): array {
-    // Old API ads.campaigns.update was shut down 2026-11-16. New API v1 has no
-    // countryTarget write; per-site bids use PUT /stats/sites/bids instead.
-    // Keep this page read-only until the owner approves a new write design.
+    $base = 'https://partners.kadam.net/api/v1';
+    $id = (int)$cfg['campaignId'];
+    $token = (string)$cfg['bearer'];
+    [$code, $raw, $d] = kg_api('GET', "$base/campaigns/$id", $token, null, $timeout);
+    if ($code !== 200 || empty($d['success'])) {
+        return ['http'=>$code, 'error'=>'GET campaign failed', 'raw'=>substr($raw,0,300), 'json'=>null];
+    }
+    $camp = $d['data'];
+    $camp['bids'] = $data['bids'];
+    [$code2, $raw2, $d2] = kg_api('PUT', "$base/campaigns/$id/update", $token, $camp, $timeout);
+    if ($code2 !== 200 || empty($d2['success'])) {
+        return ['http'=>$code2, 'error'=>'PUT update failed', 'raw'=>substr($raw2,0,300), 'json'=>$d2];
+    }
+    [$code3, $raw3, $d3] = kg_api('GET', "$base/campaigns/$id", $token, null, $timeout);
+    $got = $d3['data']['bids'] ?? [];
+    $n = 0; foreach ($got as $g) $n += count($g['countries'] ?? []);
     return [
-        'http'  => 0,
-        'error' => 'countryTarget writes are not supported by Kadam API v1',
-        'raw'   => null,
-        'json'  => null,
+        'http'  => $code2,
+        'error' => null,
+        'raw'   => substr($raw2, 0, 300),
+        'json'  => $d2,
+        'readback' => ['http'=>$code3, 'groups'=>count($got), 'countries'=>$n],
     ];
 }
+
 
 
 // ------------------ dates (для BL-статистики) ------------------
@@ -376,11 +406,16 @@ foreach ($planByCc as $cc => $plan) {
 }
 
 if ($countryTarget && isset($_POST['kadam_geo_apply'])) {
-    $payload = [
-        'client_id'     => $KADAM['client_id'],
-        'campaign_id'   => $KADAM['campaignId'],
-        'countryTarget' => $countryTarget,
-    ];
+    // API v1 format: bids[] groups of {bid, leadCost, countries:[geo ids]}.
+    $bidGroups = [];
+    foreach ($countryTarget as $regionId => $x) {
+        $key = number_format((float)$x['bid'], 6, '.', '');
+        if (!isset($bidGroups[$key])) {
+            $bidGroups[$key] = ['bid'=>(float)$x['bid'], 'leadCost'=>(float)($x['leadCost'] ?? 0.01), 'countries'=>[]];
+        }
+        $bidGroups[$key]['countries'][] = (int)$regionId;
+    }
+    $payload = ['bids' => array_values($bidGroups)];
     $kadamUpdateResult = kadam_post_update_campaign($payload, $KADAM);
 }
 
@@ -582,7 +617,7 @@ foreach ($geoStatsByCc as $st) if (!empty($st['is_bad'])) $badCount++;
     </div>
 </div>
 
-<h3 class="mt-4 mb-2">Ответ Kadam (API v1: countryTarget write не поддерживается)</h3>
+<h3 class="mt-4 mb-2">Ответ Kadam (API v1: bids по странам)</h3>
 <pre class="kadam-json"><?=h(json_encode($kadamUpdateResult, JSON_UNESCAPED_UNICODE | JSON_PRETTY_PRINT))?></pre>
 
 <script>
