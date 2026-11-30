@@ -34,6 +34,31 @@ function api_cache(string $key, callable $fetch): array {
     return $out;
 }
 
+/** MCP JSON-RPC вызов MyBid (SSE или JSON). */
+function mcp_call(string $method, array $params, ?int $id, string $token): ?array {
+    $body = ['jsonrpc' => '2.0', 'method' => $method];
+    if ($params !== []) $body['params'] = $params;
+    if ($id !== null) $body['id'] = $id;
+    $ch = curl_init('https://agent.mybid.io/mcp');
+    curl_setopt_array($ch, [
+        CURLOPT_POST => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 40,
+        CURLOPT_HTTPHEADER => [
+            'Authorization: Bearer ' . $token, 'Content-Type: application/json',
+            'Accept: application/json, text/event-stream', 'User-Agent: curl/8.5.0',
+        ],
+        CURLOPT_POSTFIELDS => json_encode($body, JSON_UNESCAPED_SLASHES),
+    ]);
+    $raw = (string)curl_exec($ch);
+    if ($raw === '') return null;
+    foreach (array_reverse(explode("\n", $raw)) as $line) {
+        if (strpos($line, 'data:') === 0) {
+            $j = json_decode(trim(substr($line, 5)), true);
+            if (is_array($j)) return $j;
+        }
+    }
+    return json_decode($raw, true);
+}
+
 function api_json(string $method, string $url, string $token, ?array $body = null): array {
     $ch = curl_init($url);
     $h = ['Authorization: Bearer ' . $token, 'User-Agent: curl/8.5.0', 'Accept: application/json'];
@@ -175,35 +200,42 @@ foreach ($kadamRows as $r) $kadamByZone[(string)($r['macrosId'] ?? '')] = $r;
 $kadamSpend = 0.0; $kadamClicks = 0;
 foreach ($kadamRows as $r) { $kadamSpend += num($r['spending'] ?? $r['spent'] ?? 0); $kadamClicks += (int)num($r['clicks'] ?? 0); }
 
-// ---- MyBid: доход по тегу fapa.cam ----
+// ---- MyBid: доход через MCP, все сайты сведены вместе ----
 $crm = db_connect('fapacrm');
 $mbrow = $crm->query("SELECT params_json FROM crm_cron_jobs WHERE id=151 AND connector='mybid_revenue_tag' AND is_enabled=1")->fetch_assoc();
-$mybidRevenue = null; $mybidError = null;
+$mybidRevenue = null; $allSitesRevenue = null; $mybidTop = []; $mybidError = null;
 if ($mbrow) {
     $p = json_decode($mbrow['params_json'], true);
-    $mb = api_cache('mybid-' . $from . '-' . $to, function () use ($p, $from, $to) {
-        $q = http_build_query([
-            'token' => $p['token'], 'date1' => $from, 'date2' => $to,
-            'fields' => 'tag_name,money', 'orderBy' => '-money', 'limit' => 1000, 'offset' => 0,
-        ], '', '&', PHP_QUERY_RFC3986);
-        $ch = curl_init(($p['stats_url'] ?? 'https://publishers.mybid.io/backend/api/public/stats') . '?' . $q);
-        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 25, CURLOPT_HTTPHEADER => ['Accept: application/json']]);
-        $raw = curl_exec($ch);
-        $d = json_decode((string)$raw, true);
-        $rows = $d['response']['data'] ?? $d['data'] ?? [];
-        $want = preg_replace('/\s*\(\d+\)\s*$/', '', (string)($p['tag_name'] ?? ''));
-        foreach ($rows as $r) {
-            if (strcasecmp(preg_replace('/\s*\(\d+\)\s*$/', '', (string)($r['tag_name'] ?? '')), $want) === 0) {
-                return ['revenue' => (float)($r['money'] ?? 0)];
-            }
+    $mb = api_cache('mcp-mybid-' . $from . '-' . $to, function () use ($p, $from, $to) {
+        $t = (string)$p['token'];
+        mcp_call('initialize', ['protocolVersion'=>'2025-06-18', 'capabilities'=>[],
+                  'clientInfo'=>['name'=>'fapa-admin','version'=>'1']], 1, $t);
+        mcp_call('notifications/initialized', [], null, $t);
+        $r = mcp_call('tools/call', ['name'=>'run_report', 'arguments'=>[
+            'date_from'=>$from, 'date_to'=>$to, 'metrics'=>['money'],
+            'dimensions'=>['tag_id'], 'limit'=>1000,
+        ]], 4, $t);
+        $sc = $r['result']['structuredContent'] ?? [];
+        $rows = $sc['rows'] ?? [];
+        $fapa = 0.0;
+        foreach ($rows as $row) {
+            $tag = (string)($row['tag_id'] ?? $row['tag_name'] ?? '');
+            if (strpos($tag, '474410') !== false) $fapa += (float)($row['money'] ?? 0);
         }
-        return ['revenue' => 0.0];
+        return [
+            'fapa' => $fapa,
+            'all'  => (float)($sc['totals']['money'] ?? 0),
+            'rows' => array_slice($rows, 0, 20),
+        ];
     });
-    $mybidRevenue = $mb['revenue'] ?? null;
+    $mybidRevenue = $mb['fapa'] ?? null;
+    $allSitesRevenue = $mb['all'] ?? null;
+    $mybidTop = $mb['rows'] ?? [];
     $mybidError = $mb['error'] ?? null;
 } else {
     $mybidError = 'задание mybid_revenue_tag (id 151) выключено';
 }
+
 ?>
 <h2 class="mb-3">Закуп · fapa.cam</h2>
 <form method="get" class="row g-2 align-items-end mb-4">
@@ -219,6 +251,7 @@ if ($mbrow) {
       'Клики' => number_format($kadClicks), 'Расход Kadam' => money($kadSpend),
       'CPM расхода' => cpm($kadSpend, $kadClicks),
       'Доход MyBid' => $mybidRevenue === null ? 'н/д' : money($mybidRevenue),
+      'Все сайты MyBid' => $allSitesRevenue === null ? 'н/д' : money($allSitesRevenue),
       'CPM дохода' => $mybidRevenue === null ? 'н/д' : cpm((float)$mybidRevenue, $kadClicks),
       'Лиды L1' => number_format($totalLeads),
       'ROI' => $mybidRevenue === null ? '—' : pct((float)$mybidRevenue, $kadSpend),
@@ -307,6 +340,28 @@ if ($mbrow) {
         </tr>
       <?php endforeach; ?>
       </tbody>
+    </table></div>
+  </div>
+</div>
+
+
+<div class="card mb-4">
+  <div class="card-body">
+    <h5 class="card-title">Сайты MyBid (MCP, сведены вместе)</h5>
+    <div class="small text-muted mb-2">Доход по всем тегам аккаунта через MCP `run_report`; строка fapa.cam — тег 474410. Итог внизу — сумма всех сайтов.</div>
+    <div class="table-responsive"><table class="table table-sm table-striped">
+      <thead><tr><th>Тег / сайт</th><th>ID</th><th>Доход</th></tr></thead>
+      <tbody>
+      <?php if (!$mybidTop): ?><tr><td colspan="3" class="text-center text-muted">Нет данных MCP</td></tr><?php endif; ?>
+      <?php foreach ($mybidTop as $r): ?>
+        <tr>
+          <td><?php echo h((string)($r['tag_name'] ?? '—')); ?></td>
+          <td><?php echo h((string)($r['tag_id'] ?? '—')); ?></td>
+          <td><?php echo money((float)($r['money'] ?? 0)); ?></td>
+        </tr>
+      <?php endforeach; ?>
+      </tbody>
+      <tfoot><tr class="fw-bold"><td colspan="2">ВСЕ САЙТЫ</td><td><?php echo $allSitesRevenue === null ? 'н/д' : money($allSitesRevenue); ?></td></tr></tfoot>
     </table></div>
   </div>
 </div>

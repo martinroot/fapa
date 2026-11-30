@@ -382,7 +382,7 @@ $videosJson = json_encode($initialVideos, JSON_UNESCAPED_UNICODE);
     (function(m,e,t,r,i,k,a){m[i]=m[i]||function(){(m[i].a=m[i].a||[]).push(arguments)};m[i].l=1*new Date();for(var j=0;j<e.scripts.length;j++){if(e.scripts[j].src===r){return;}}k=e.createElement(t),a=e.getElementsByTagName(t)[0],k.async=1,k.src=r,a.parentNode.insertBefore(k,a)})(window,document,'script','https://mc.yandex.ru/metrika/tag.js','ym');
     ym(97866307,'init',{clickmap:true,accurateTrackBounce:true,trackLinks:true});
   </script>
-  <script src="/scripts/ads.js?v=clean1" id="ads-js"></script>
+  <script src="/scripts/ads.js?v=gate5" id="ads-js"></script>
 
   <script src="/js/hls.min.js"></script>
   <script src="/js/tailwind.min.js"></script>
