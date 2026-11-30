@@ -1,0 +1,245 @@
+<?php
+declare(strict_types=1);
+/**
+ * Закуп: разрез по странам и паблишерам (глубина), Kadam + MyBid.
+ * Read-only. Токены берутся из CRM, в коде секретов нет.
+ */
+if (!function_exists('db_connect')) require_once __DIR__ . '/../config_admin.php';
+require_once __DIR__ . '/../kadam_config.php';
+
+/** @var string $DB_NAME */
+$conn = db_connect($DB_NAME);
+
+$from = (string)($_GET['from'] ?? date('Y-m-d', strtotime('-7 days')));
+$to   = (string)($_GET['to'] ?? date('Y-m-d'));
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $from)) $from = date('Y-m-d', strtotime('-7 days'));
+if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $to))   $to = date('Y-m-d');
+if ($from > $to) [$from, $to] = [$to, $from];
+$between = " BETWEEN '" . $from . " 00:00:00' AND '" . $to . " 23:59:59'";
+
+function num($v): float { return (float)($v ?? 0); }
+function money($v): string { return number_format((float)$v, 4, '.', ' '); }
+function cpm(float $money, int $n): string { return $n > 0 ? number_format($money / $n * 1000, 4, '.', ' ') : '0.0000'; }
+function pct(float $rev, float $spend): string { return $spend > 0 ? number_format(($rev - $spend) / $spend * 100, 1, '.', ' ') : '—'; }
+
+/** Кэш ответов внешних API, чтобы не дёргать их на каждую перезагрузку. */
+function api_cache(string $key, callable $fetch): array {
+    $file = sys_get_temp_dir() . '/fapa_buy_' . md5($key) . '.json';
+    if (is_file($file) && time() - (int)filemtime($file) < 300) {
+        $j = json_decode((string)file_get_contents($file), true);
+        if (is_array($j)) return $j;
+    }
+    try { $out = $fetch(); } catch (Throwable $e) { return ['error' => $e->getMessage(), 'rows' => []]; }
+    file_put_contents($file, json_encode($out, JSON_UNESCAPED_UNICODE));
+    return $out;
+}
+
+function api_json(string $method, string $url, string $token, ?array $body = null): array {
+    $ch = curl_init($url);
+    $h = ['Authorization: Bearer ' . $token, 'User-Agent: curl/8.5.0', 'Accept: application/json'];
+    $opt = [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 25, CURLOPT_CUSTOMREQUEST => $method, CURLOPT_HTTPHEADER => $h];
+    if ($body !== null) {
+        $h[] = 'Content-Type: application/json';
+        $opt[CURLOPT_HTTPHEADER] = $h;
+        $opt[CURLOPT_POSTFIELDS] = json_encode($body, JSON_UNESCAPED_SLASHES);
+    }
+    curl_setopt_array($ch, $opt);
+    $raw = curl_exec($ch);
+    $code = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
+    if ($raw === false || $code < 200 || $code >= 300) throw new RuntimeException("HTTP $code");
+    $d = json_decode((string)$raw, true);
+    if (!is_array($d)) throw new RuntimeException('bad JSON');
+    return $d;
+}
+
+// ---- Страны (локальные клики: расход из c4/cost, лиды, JS) ----
+$sqlCountry = "
+  SELECT country, COUNT(*) clicks, COALESCE(SUM(cost),0) spend, COALESCE(SUM(revenue),0) rev,
+         SUM(js=1) js, SUM(lead1>0) l1, SUM(lead2>0) l2, SUM(lead3>0) l3, SUM(lead4>0) l4, SUM(lead5>0) l5
+  FROM clicks WHERE ts $between
+  GROUP BY country ORDER BY spend DESC, clicks DESC LIMIT 300
+";
+$countries = [];
+$rc = $conn->query($sqlCountry);
+if ($rc) while ($r = $rc->fetch_assoc()) $countries[] = $r;
+
+// ---- Паблишеры (c1 = macrosId) + глубина ----
+$sqlPub = "
+  SELECT c1 pub, COUNT(*) clicks, COALESCE(SUM(cost),0) spend, COALESCE(SUM(revenue),0) rev,
+         SUM(js=1) js, SUM(lead1>0) l1, SUM(lead2>0) l2, SUM(lead3>0) l3, SUM(lead4>0) l4, SUM(lead5>0) l5
+  FROM clicks WHERE ts $between AND c1<>'' GROUP BY c1 ORDER BY clicks DESC LIMIT 200
+";
+$pubs = [];
+$rp = $conn->query($sqlPub);
+if ($rp) while ($r = $rp->fetch_assoc()) $pubs[] = $r;
+
+$depth = ['1–9' => [0,0,0.0,0.0], '10–49' => [0,0,0.0,0.0], '50–199' => [0,0,0.0,0.0], '200+' => [0,0,0.0,0.0]];
+$allPubs = [];
+$rall = $conn->query("SELECT c1 pub, COUNT(*) clicks, COALESCE(SUM(cost),0) spend, SUM(lead1>0) l1 FROM clicks WHERE ts $between AND c1<>'' GROUP BY c1");
+if ($rall) while ($r = $rall->fetch_assoc()) {
+    $allPubs[] = $r;
+    $n = (int)$r['clicks'];
+    $k = $n < 10 ? '1–9' : ($n < 50 ? '10–49' : ($n < 200 ? '50–199' : '200+'));
+    $depth[$k][0]++; $depth[$k][1] += $n; $depth[$k][2] += (float)$r['spend']; $depth[$k][3] += (int)$r['l1'];
+}
+
+// ---- Итоги ----
+$rowTotal = $conn->query("SELECT COUNT(*) clicks, COALESCE(SUM(cost),0) spend, SUM(js=1) js,
+                          SUM(lead1>0) l1, SUM(lead2>0) l2, SUM(lead3>0) l3, SUM(lead4>0) l4, SUM(lead5>0) l5
+                          FROM clicks WHERE ts $between")->fetch_assoc() ?: [];
+$totalClicks = (int)($rowTotal['clicks'] ?? 0);
+$totalSpend = (float)($rowTotal['spend'] ?? 0);
+$totalLeads = (int)($rowTotal['l1'] ?? 0);
+
+// ---- Kadam: паблишеры по campaigns 973225 ----
+[$kbearer, $kapp, $kcli] = fapa_kadam_token();
+$kadam = api_cache('kadam-sites-' . $from . '-' . $to, function () use ($kbearer, $from, $to) {
+    $rows = [];
+    for ($page = 1; $page <= 5; $page++) {
+        $d = api_json('POST', 'https://partners.kadam.net/api/v1/stats/sites', $kbearer, [
+            'page' => $page, 'perPage' => 500,
+            'filters' => ['dateFrom' => $from, 'dateTo' => $to, 'campaignIds' => [973225], 'view' => 'all'],
+        ]);
+        $data = $d['data'] ?? [];
+        $batch = $data['rows'] ?? [];
+        foreach ($batch as $r) $rows[(string)($r['macrosId'] ?? '')] = $r;
+        $total = (int)($data['totalRows'] ?? 0);
+        if (!$batch || count($rows) >= $total) break;
+    }
+    return ['rows' => array_values($rows)];
+});
+$kadamRows = $kadam['rows'] ?? [];
+$kadamByZone = [];
+foreach ($kadamRows as $r) $kadamByZone[(string)($r['macrosId'] ?? '')] = $r;
+$kadamSpend = 0.0; $kadamClicks = 0;
+foreach ($kadamRows as $r) { $kadamSpend += num($r['spending'] ?? $r['spent'] ?? 0); $kadamClicks += (int)num($r['clicks'] ?? 0); }
+
+// ---- MyBid: доход по тегу fapa.cam ----
+$crm = db_connect('fapacrm');
+$mbrow = $crm->query("SELECT params_json FROM crm_cron_jobs WHERE id=151 AND connector='mybid_revenue_tag' AND is_enabled=1")->fetch_assoc();
+$mybidRevenue = null; $mybidError = null;
+if ($mbrow) {
+    $p = json_decode($mbrow['params_json'], true);
+    $mb = api_cache('mybid-' . $from . '-' . $to, function () use ($p, $from, $to) {
+        $q = http_build_query([
+            'token' => $p['token'], 'date1' => $from, 'date2' => $to,
+            'fields' => 'tag_name,money', 'orderBy' => '-money', 'limit' => 1000, 'offset' => 0,
+        ], '', '&', PHP_QUERY_RFC3986);
+        $ch = curl_init(($p['stats_url'] ?? 'https://publishers.mybid.io/backend/api/public/stats') . '?' . $q);
+        curl_setopt_array($ch, [CURLOPT_RETURNTRANSFER => true, CURLOPT_TIMEOUT => 25, CURLOPT_HTTPHEADER => ['Accept: application/json']]);
+        $raw = curl_exec($ch);
+        $d = json_decode((string)$raw, true);
+        $rows = $d['response']['data'] ?? $d['data'] ?? [];
+        $want = preg_replace('/\s*\(\d+\)\s*$/', '', (string)($p['tag_name'] ?? ''));
+        foreach ($rows as $r) {
+            if (strcasecmp(preg_replace('/\s*\(\d+\)\s*$/', '', (string)($r['tag_name'] ?? '')), $want) === 0) {
+                return ['revenue' => (float)($r['money'] ?? 0)];
+            }
+        }
+        return ['revenue' => 0.0];
+    });
+    $mybidRevenue = $mb['revenue'] ?? null;
+    $mybidError = $mb['error'] ?? null;
+} else {
+    $mybidError = 'задание mybid_revenue_tag (id 151) выключено';
+}
+?>
+<h2 class="mb-3">Закуп · fapa.cam</h2>
+<form method="get" class="row g-2 align-items-end mb-4">
+  <input type="hidden" name="page" value="buy_traffic">
+  <div class="col-auto"><label class="form-label small mb-0">С</label><input type="date" name="from" value="<?php echo h($from); ?>" class="form-control form-control-sm"></div>
+  <div class="col-auto"><label class="form-label small mb-0">По</label><input type="date" name="to" value="<?php echo h($to); ?>" class="form-control form-control-sm"></div>
+  <div class="col-auto"><button class="btn btn-sm btn-primary">Показать</button></div>
+  <div class="col-auto small text-muted">Кампания Kadam 973225 · данные MyBid по тегу fapa.cam</div>
+</form>
+
+<div class="row g-3 mb-4">
+  <?php foreach ([
+      'Клики' => number_format($totalClicks), 'Расход' => money($totalSpend),
+      'CPM расхода' => cpm($totalSpend, $totalClicks),
+      'Доход MyBid' => $mybidRevenue === null ? 'н/д' : money($mybidRevenue),
+      'CPM дохода' => $mybidRevenue === null ? 'н/д' : cpm((float)$mybidRevenue, $totalClicks),
+      'Лиды L1' => number_format($totalLeads),
+      'ROI' => $mybidRevenue === null ? '—' : pct((float)$mybidRevenue, $totalSpend),
+  ] as $k => $v): ?>
+    <div class="col-md-3"><div class="card"><div class="card-body py-2">
+      <div class="small text-muted"><?php echo h($k); ?></div><div class="h5 mb-0"><?php echo h($v); ?></div>
+    </div></div></div>
+  <?php endforeach; ?>
+</div>
+
+<?php if (!empty($kadam['error']) || $mybidError): ?>
+  <div class="alert alert-warning small">
+    Kadam: <?php echo h($kadam['error'] ?? 'ok'); ?> · MyBid: <?php echo h($mybidError ?? 'ok'); ?>
+  </div>
+<?php endif; ?>
+
+<div class="card mb-4">
+  <div class="card-body">
+    <h5 class="card-title">Страны: расход / доход / CPM</h5>
+    <div class="small text-muted mb-2">Доход по стране недоступен: MyBid считает деньги по тегу без разреза по гео. CPM дохода считается глобально, CPM расхода — по стране.</div>
+    <div class="table-responsive"><table class="table table-sm table-striped align-middle">
+      <thead><tr><th>Страна</th><th>Клики</th><th>Расход</th><th>CPM расхода</th><th>JS %</th><th>L1</th><th>L2–L5</th><th>CPM L1</th></tr></thead>
+      <tbody>
+      <?php if (!$countries): ?><tr><td colspan="8" class="text-center text-muted">Нет данных</td></tr><?php endif; ?>
+      <?php foreach ($countries as $r): $n = (int)$r['clicks']; $sp = num($r['spend']); ?>
+        <tr>
+          <td><b><?php echo h($r['country'] ?: '??'); ?></b></td>
+          <td><?php echo $n; ?></td>
+          <td><?php echo money($sp); ?></td>
+          <td><?php echo cpm($sp, $n); ?></td>
+          <td><?php echo $n ? number_format(num($r['js']) / $n * 100, 1, '.', ' ') : '0'; ?></td>
+          <td><?php echo (int)$r['l1']; ?></td>
+          <td><?php echo (int)$r['l2'] + (int)$r['l3'] + (int)$r['l4'] + (int)$r['l5']; ?></td>
+          <td><?php echo cpm((int)$r['l1'], $n); ?></td>
+        </tr>
+      <?php endforeach; ?>
+      </tbody>
+    </table></div>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-body">
+    <h5 class="card-title">Глубина паблишеров</h5>
+    <div class="table-responsive"><table class="table table-sm table-striped">
+      <thead><tr><th>Кликов на паблишер</th><th>Паблишеров</th><th>Кликов</th><th>Расход</th><th>Лидов L1</th></tr></thead>
+      <tbody>
+      <?php foreach ($depth as $k => $v): ?>
+        <tr><td><?php echo h($k); ?></td><td><?php echo $v[0]; ?></td><td><?php echo $v[1]; ?></td><td><?php echo money($v[2]); ?></td><td><?php echo $v[3]; ?></td></tr>
+      <?php endforeach; ?>
+      </tbody>
+    </table></div>
+    <div class="small text-muted">Всего паблишеров с кликами: <?php echo count($allPubs); ?> · Kadam API вернул: <?php echo count($kadamRows); ?> · расход Kadam API: <?php echo money($kadamSpend); ?> · клики Kadam API: <?php echo $kadamClicks; ?></div>
+  </div>
+</div>
+
+<div class="card mb-4">
+  <div class="card-body">
+    <h5 class="card-title">Паблишеры: локальная воронка + Kadam</h5>
+    <div class="table-responsive"><table class="table table-sm table-striped align-middle">
+      <thead><tr><th>macrosId</th><th>Клики</th><th>Расход</th><th>JS</th><th>L1</th><th>L2–L5</th><th>В ChS</th><th>Kadam показы</th><th>Kadam клики</th><th>Kadam расход</th><th>ROI Kadam</th></tr></thead>
+      <tbody>
+      <?php if (!$pubs): ?><tr><td colspan="11" class="text-center text-muted">Нет данных</td></tr><?php endif; ?>
+      <?php foreach ($pubs as $r):
+          $zone = (string)$r['pub'];
+          $k = $kadamByZone[$zone] ?? [];
+      ?>
+        <tr>
+          <td class="small"><?php echo h(substr($zone, 0, 22)); ?></td>
+          <td><?php echo (int)$r['clicks']; ?></td>
+          <td><?php echo money(num($r['spend'])); ?></td>
+          <td><?php echo (int)$r['js']; ?></td>
+          <td><?php echo (int)$r['l1']; ?></td>
+          <td><?php echo (int)$r['l2'] + (int)$r['l3'] + (int)$r['l4'] + (int)$r['l5']; ?></td>
+          <td><?php echo !empty($k['isInBlackList']) ? 'да' : '—'; ?></td>
+          <td><?php echo number_format((int)num($k['views'] ?? 0)); ?></td>
+          <td><?php echo number_format((int)num($k['clicks'] ?? 0)); ?></td>
+          <td><?php echo money(num($k['spending'] ?? 0)); ?></td>
+          <td><?php echo h((string)($k['ROI'] ?? '—')); ?></td>
+        </tr>
+      <?php endforeach; ?>
+      </tbody>
+    </table></div>
+  </div>
+</div>

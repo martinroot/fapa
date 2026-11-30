@@ -130,6 +130,13 @@ global $DB_NAME, $DB_USER, $DB_HOST;
                     </a>
                 </li>
 
+                <li>
+                    <a class="nav-link <?php echo $page === 'buy_traffic' ? 'active' : ''; ?>"
+                       href="menu.php?page=buy_traffic">
+                        Закуп (страны / паблишеры)
+                    </a>
+                </li>
+
                 <!-- управление GEO-ставками Kadam -->
                 <li>
                     <a class="nav-link <?php echo $page === 'kadam_geo' ? 'active' : ''; ?>"
@@ -196,6 +203,10 @@ global $DB_NAME, $DB_USER, $DB_HOST;
             <?php elseif ($page === 'countries'): ?>
 
                 <?php require __DIR__ . '/pages/countries.php'; ?>
+
+            <?php elseif ($page === 'buy_traffic'): ?>
+
+                <?php require __DIR__ . '/pages/buy_traffic.php'; ?>
 
             <?php elseif ($page === 'kadam_geo'): ?>
 
