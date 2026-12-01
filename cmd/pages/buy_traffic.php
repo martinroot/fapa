@@ -262,6 +262,20 @@ if ($mbrow) {
   <?php endforeach; ?>
 </div>
 
+<?php
+$decisionRaw = @shell_exec('/usr/bin/php /root/fapa_buy_recommend.php 2>/dev/null');
+$decision = trim((string)$decisionRaw);
+$verdict = 'н/д';
+if (preg_match('/verdict=([A-Z_]+)/', $decision, $m)) $verdict = $m[1];
+$color = $verdict === 'SCALE_CAREFUL' ? 'success' : ($verdict === 'CUT' ? 'danger' : ($verdict === 'HOLD' ? 'warning' : 'secondary'));
+?>
+<div class="card mb-4 border-<?php echo h($color); ?>">
+  <div class="card-body">
+    <h5 class="card-title">Решение по закупу <span class="badge bg-<?php echo h($color); ?>"><?php echo h($verdict); ?></span></h5>
+    <div class="small text-muted"><?php echo h($decision ?: 'Нет снимков: выполните php /root/fapa_traffic_snapshot.php'); ?></div>
+  </div>
+</div>
+
 <?php if (!empty($kadam['error']) || $mybidError): ?>
   <div class="alert alert-warning small">
     Kadam: <?php echo h($kadam['error'] ?? 'ok'); ?> · MyBid: <?php echo h($mybidError ?? 'ok'); ?>
