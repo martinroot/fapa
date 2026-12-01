@@ -27,6 +27,19 @@
     return null;
   }
 
+  // Баннер считается загруженным только когда его содержимое отрисовано.
+  function adReady() {
+    var c = adContainer();
+    if (!c) return null;
+    var f = c.querySelector('iframe');
+    if (!f || f.offsetWidth < 50 || f.offsetHeight < 50) return null;
+    try {
+      var d = f.contentDocument;
+      if (!d || d.readyState !== 'complete' || !d.body || d.body.innerHTML.length < 200) return null;
+    } catch (_) { return null; }
+    return c;
+  }
+
   function injectStyle() {
     if (document.getElementById('fapaAdGateStyle')) return;
     var s = document.createElement('style');
@@ -98,7 +111,7 @@
     var started = false;
     function begin() {
       if (started) return;
-      var ad = adContainer();
+      var ad = adReady();
       if (!ad) return;
       started = true;
       try { ad.style.display = ''; } catch (_) {}
